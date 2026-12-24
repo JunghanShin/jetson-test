@@ -1,19 +1,20 @@
 // ============================================================================
-// run_test.cpp : 테스트 케이스(A, B, C, D)별로 stress 와 trigger 를 실행하고,
+// run_test.cpp : 테스트 케이스(A, B, C, D, E)별로 stress 와 trigger 를 실행하고,
 //                10ms 마다의 예정/실제 시각과 CPU 사용량을 실시간으로 보여준 뒤 최종 분석을 출력한다.
 //
 // 사용법:  ./run_test <단계> <측정 초>   (trigger, stress 와 같은 폴더에서 실행)
 //   예)    ./run_test A 10          -> 부하 없음
 //          sudo ./run_test B 10    -> 부하 있음 (개수는 main 의 threads)
-// 결과:    result_<단계>_<부하 수>_<트리거 번호>.txt  에 지연(ms)이 한 줄에 하나씩 저장된다
+// 결과:    result_<단계>_<부하 수>_<측정 초>s_<트리거 번호>.txt  에 지연(ms)이 한 줄에 하나씩 저장된다
 //
 //   단계   부하   트리거 2개
 //    A     없음   고정 안 함        기준값
 //    B     있음   고정 안 함        문제 재현
 //    C     있음   6, 7번에 고정     고정만으로 충분한가?
 //    D     있음   6, 7번에 고정     C 와 같고 + 6, 7번 코어를 분리(isolation)
+//    E     있음   6, 7번에 고정     D 와 같지만 cpuset 대신 부팅 옵션(isolcpus)으로 분리
 //
-// 읽는 순서: test_A -> test_B -> test_C -> test_D 를 먼저 보고, 모르는 함수가 나오면 위로 올라가서 보세요.
+// 읽는 순서: test_A -> test_B -> test_C -> test_D -> test_E 를 먼저 보고, 모르는 함수가 나오면 위로 올라가서 보세요.
 // ============================================================================
 #include <fcntl.h>      // open, O_NONBLOCK : 파일 열기, 옵션
 #include <sched.h>      // sched_setaffinity : 코어 고정
@@ -384,16 +385,16 @@ bool report(bool ok, const Trigger& t1, const Trigger& t2, std::vector<double> a
 }
 
 // ---- 코어 분리 (D 에서만 사용) ----
-bool g_isolated         = false;   // 분리를 시작했는가 (되돌릴 것이 있는가)
+bool g_group_made       = false;   // 우리 그룹을 만들었는가 (그렇다면 지워야 한다)
 std::string g_original_cpus;       // 분리하기 전에 시스템이 쓸 수 있던 코어
 bool g_cpuset_turned_on = false;   // cpuset 기능을 우리가 켰는가 (그렇다면 끌 책임도 우리에게 있다)
 
-// 분리를 풀고 원래대로 되돌린다. 여러 번 불러도 안전하다
+// 분리를 풀고 원래대로 되돌린다. 우리가 실제로 바꾼 것만 되돌리고, 여러 번 불러도 안전하다
 void isolate_off() {
-    if (!g_isolated) return;
-    g_isolated = false;
+    if (!g_group_made && !g_cpuset_turned_on) return;
     // 그룹 폴더를 지우면 커널이 6, 7번을 시스템에 돌려준다
-    if (rmdir(ISO_GROUP.c_str()) != 0) perror("분리 해제 실패 (재부팅하면 풀립니다)");
+    if (g_group_made && rmdir(ISO_GROUP.c_str()) != 0) perror("분리 해제 실패 (재부팅하면 풀립니다)");
+    g_group_made = false;
     if (g_cpuset_turned_on) write_file(CGROUP_ROOT + "/cgroup.subtree_control", "-cpuset");
     g_cpuset_turned_on = false;
 
@@ -420,19 +421,24 @@ bool isolate_on() {
 
     rmdir(ISO_GROUP.c_str());      // 지난번에 비정상 종료해서 남은 그룹이 있으면 지운다 (없으면 그냥 실패)
     g_original_cpus = read_file(CGROUP_ROOT + "/cpuset.cpus.effective");
-    g_isolated = true;
 
     // 1) 하위 그룹에서 cpuset(코어 나누기) 기능을 쓸 수 있게 켠다. 이미 켜져 있으면 건드리지 않는다
     //    npos : find 가 "못 찾음"을 알리는 값
     std::string control = CGROUP_ROOT + "/cgroup.subtree_control";
     if (read_file(control).find("cpuset") == std::string::npos) {
-        if (!write_file(control, "+cpuset")) return false;
+        if (!write_file(control, "+cpuset")) {
+            // VS Code 의 C++ 확장(cpptools)이 켜져 있으면 커널이 거부한다 (코어 배정을 바꿀 수 없는 스레드를 쓰기 때문)
+            fprintf(stderr, "VS Code 의 cpptools 때문일 수 있습니다. 이렇게 다시 실행하세요:\n"
+                            "  sudo pkill cpptools; sudo ./run_test D <측정 초>\n");
+            return false;
+        }
         g_cpuset_turned_on = true;
     }
 
     // 2) 그룹을 만들고 6, 7번을 배정한다
     std::string cpus = std::to_string(TRIGGER_CPUS[0]) + "," + std::to_string(TRIGGER_CPUS[1]);   // "6,7"
     if (mkdir(ISO_GROUP.c_str(), 0755) != 0) { perror("그룹 만들기 실패"); return false; }
+    g_group_made = true;
     if (!write_file(ISO_GROUP + "/cpuset.cpus", cpus)) return false;
 
     // 3) 여기가 분리의 핵심. 2)까지는 "우리는 6, 7번만 쓴다"일 뿐 남들도 6, 7번을 쓸 수 있다.
@@ -459,8 +465,8 @@ bool isolate_on() {
 bool test_A(int seconds) {
     printf("[A] 부하 없음, 트리거 고정 안 함, %d초 측정\n", seconds);
     fflush(stdout);                // 모아두지 말고 바로 화면에 표시
-    std::string file1 = "result_A_0_1.txt";
-    std::string file2 = "result_A_0_2.txt";
+    std::string file1 = "result_A_0_" + std::to_string(seconds) + "s_1.txt";
+    std::string file2 = "result_A_0_" + std::to_string(seconds) + "s_2.txt";
 
     Trigger trigger1 = start_trigger(seconds, NO_PIN, file1);
     Trigger trigger2 = start_trigger(seconds, NO_PIN, file2);
@@ -475,8 +481,8 @@ bool test_A(int seconds) {
 bool test_B(int seconds, int threads) {
     printf("[B] 부하 %d개, 트리거 고정 안 함, %d초 측정\n", threads, seconds);
     fflush(stdout);
-    std::string file1 = "result_B_" + std::to_string(threads) + "_1.txt";   // 예) result_B_24_1.txt
-    std::string file2 = "result_B_" + std::to_string(threads) + "_2.txt";
+    std::string file1 = "result_B_" + std::to_string(threads) + "_" + std::to_string(seconds) + "s_1.txt";   // 예) result_B_24_30s_1.txt
+    std::string file2 = "result_B_" + std::to_string(threads) + "_" + std::to_string(seconds) + "s_2.txt";
 
     pid_t stress   = start_stress(threads, seconds);
     Trigger trigger1 = start_trigger(seconds, NO_PIN, file1);
@@ -495,8 +501,8 @@ bool test_C(int seconds, int threads) {
     printf("[C] 부하 %d개, 트리거를 %d, %d번 코어에 고정, %d초 측정\n",
            threads, TRIGGER_CPUS[0], TRIGGER_CPUS[1], seconds);
     fflush(stdout);
-    std::string file1 = "result_C_" + std::to_string(threads) + "_1.txt";
-    std::string file2 = "result_C_" + std::to_string(threads) + "_2.txt";
+    std::string file1 = "result_C_" + std::to_string(threads) + "_" + std::to_string(seconds) + "s_1.txt";
+    std::string file2 = "result_C_" + std::to_string(threads) + "_" + std::to_string(seconds) + "s_2.txt";
 
     pid_t stress   = start_stress(threads, seconds);
     Trigger trigger1 = start_trigger(seconds, TRIGGER_CPUS[0], file1);
@@ -516,8 +522,8 @@ bool test_D(int seconds, int threads) {
     printf("[D] 부하 %d개, 트리거를 %d, %d번 코어에 고정 + 코어 분리, %d초 측정\n",
            threads, TRIGGER_CPUS[0], TRIGGER_CPUS[1], seconds);
     fflush(stdout);
-    std::string file1 = "result_D_" + std::to_string(threads) + "_1.txt";
-    std::string file2 = "result_D_" + std::to_string(threads) + "_2.txt";
+    std::string file1 = "result_D_" + std::to_string(threads) + "_" + std::to_string(seconds) + "s_1.txt";
+    std::string file2 = "result_D_" + std::to_string(threads) + "_" + std::to_string(seconds) + "s_2.txt";
 
     if (!isolate_on()) return false;        // 실패하면 atexit 로 예약한 isolate_off 가 정리한다
 
@@ -533,18 +539,67 @@ bool test_D(int seconds, int threads) {
     return report(ok && stress_ok, trigger1, trigger2, average, true);
 }
 
+// 부팅 옵션 isolcpus 로 분리된 코어 목록. 없으면 빈 글자, 6, 7번이면 "6-7"
+std::string boot_isolated_cpus() {
+    return read_file("/sys/devices/system/cpu/isolated");
+}
+
+// 케이스에 맞는 부팅 상태인지 확인한다. 맞으면 true
+//   E 는 isolcpus 가 켜져 있어야 하고, 나머지는 꺼져 있어야 한다. 섞이면 무엇 때문에 나온 결과인지 알 수 없다
+bool check_boot(std::string name) {
+    std::string now  = boot_isolated_cpus();
+    std::string cpu1 = std::to_string(TRIGGER_CPUS[0]), cpu2 = std::to_string(TRIGGER_CPUS[1]);
+    // 커널은 이어진 번호를 "6-7", 떨어진 번호를 "4,7" 처럼 적는다
+    std::string need = cpu1 + (TRIGGER_CPUS[1] == TRIGGER_CPUS[0] + 1 ? "-" : ",") + cpu2;
+
+    if (name == "E" && now != need) {
+        fprintf(stderr, "E 는 부팅 옵션 isolcpus=%s,%s 가 필요합니다 (지금 분리된 코어: %s). README 를 보세요\n",
+                cpu1.c_str(), cpu2.c_str(), now.empty() ? "없음" : now.c_str());
+        return false;
+    }
+    if (name != "E" && !now.empty()) {
+        fprintf(stderr, "부팅 옵션 isolcpus 로 %s번이 이미 분리돼 있어 %s 를 할 수 없습니다. "
+                        "옵션을 빼고 재부팅하세요\n", now.c_str(), name.c_str());
+        return false;
+    }
+    return true;
+}
+
+// E : D 와 같은 조건, 분리 방법만 부팅 옵션(isolcpus)  -> cpuset 만큼 막을 수 있는가?
+//     분리는 부팅할 때 끝났으므로 켜고 끄는 코드가 없고, 트리거를 넣을 그룹도 없다(false).
+//     start_stress 의 true 는 "6, 7번이 비어 있는지 확인하라"는 뜻이다
+bool test_E(int seconds, int threads) {
+    printf("[E] 부하 %d개, 트리거를 %d, %d번 코어에 고정 + 부팅 때 코어 분리(isolcpus), %d초 측정\n",
+           threads, TRIGGER_CPUS[0], TRIGGER_CPUS[1], seconds);
+    fflush(stdout);
+    std::string file1 = "result_E_" + std::to_string(threads) + "_" + std::to_string(seconds) + "s_1.txt";
+    std::string file2 = "result_E_" + std::to_string(threads) + "_" + std::to_string(seconds) + "s_2.txt";
+
+    pid_t stress   = start_stress(threads, seconds, true);
+    Trigger trigger1 = start_trigger(seconds, TRIGGER_CPUS[0], file1, false);
+    Trigger trigger2 = start_trigger(seconds, TRIGGER_CPUS[1], file2, false);
+
+    std::vector<double> average;
+    bool ok = watch_triggers(trigger1, trigger2, true, average);
+    bool stress_ok = stop_stress(stress);
+
+    return report(ok && stress_ok, trigger1, trigger2, average, true);
+}
+
 // ============================================================================
 // main : 입력을 읽고 해당하는 테스트 케이스를 부른다
 // ============================================================================
 int main(int argc, char** argv) {
     if (argc != 3 || atoi(argv[2]) < 1) {
-        fprintf(stderr, "사용법: %s <A|B|C|D> <측정 초>\n", argv[0]);
+        fprintf(stderr, "사용법: %s <A|B|C|D|E> <측정 초>\n", argv[0]);
         return 1;                                        // main 이 0 을 돌려주면 성공, 1 이면 실패라는 약속
     }
     std::string name = argv[1];
     int seconds      = atoi(argv[2]);
     int cpu_count    = sysconf(_SC_NPROCESSORS_ONLN);    // 켜져 있는 코어 수 (이 보드 12, NX 8)
     int threads      = cpu_count * 2;                    // 부하 스레드 수: 코어마다 2개씩
+
+    if (!check_boot(name)) return 1;
 
     // geteuid() 가 0 이면 관리자(root). 부하의 우선순위를 높이려면 관리자 권한이 필요하다
     if (name != "A" && geteuid() != 0) {
@@ -557,6 +612,7 @@ int main(int argc, char** argv) {
     else if (name == "B") ok = test_B(seconds, threads);
     else if (name == "C") ok = test_C(seconds, threads);
     else if (name == "D") ok = test_D(seconds, threads);
+    else if (name == "E") ok = test_E(seconds, threads);
     else    fprintf(stderr, "없는 테스트 케이스: %s\n", argv[1]);
 
     return ok ? 0 : 1;                                   // ok 면 0, 아니면 1
