@@ -5,3 +5,6 @@ cpu_isolation/trigger
 
 # 초안
 draft/
+
+# 측정 결과 (요약은 각 테스트의 README 에 정리)
+result_*.txt
