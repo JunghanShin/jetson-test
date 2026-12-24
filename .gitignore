@@ -1,0 +1,7 @@
+# 빌드 결과물 (make 로 다시 만들 수 있음)
+cpu_isolation/run_test
+cpu_isolation/stress
+cpu_isolation/trigger
+
+# 초안
+draft/
